@@ -4,11 +4,17 @@
  * A GitHub repo is a Git repo *plus* issues, pull requests, etc.
  */
 export interface GitHubRepo {
-  // TODO: Add methods to access code. Maybe represent that as `GitRepository`. For now we only
-  //   expose issues and PRs.
+  // General source-file access is not yet supported.
 
   /** Returns basic metadata about the repository. */
   getMetadata(): Promise<GitHubRepoMetadata>;
+
+  /**
+   * Reads this repository's preferred README from its default branch as original UTF-8 text,
+   * not rendered HTML. Throws if unavailable, access is denied, the text is not valid UTF-8,
+   * or the content exceeds 256 KiB. No branch or file path is required.
+   */
+  readReadme(): Promise<string>;
 
   /**
    * Creates a new issue in this repository.

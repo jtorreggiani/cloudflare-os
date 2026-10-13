@@ -160,6 +160,7 @@ type RequestOptions = {
   auth?: "bearer" | "basic" | "none";
   headers?: Record<string, string | undefined>;
   okStatuses?: number[];
+  boundedText?: number;
   basicAuth?: {
     username: string;
     password: string;
@@ -202,6 +203,28 @@ async function parseBody(response: Response): Promise<unknown> {
   }
 
   return await response.text();
+}
+
+async function readBoundedText(response: Response, limit: number): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let bytes = 0;
+  let text = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      bytes += value.byteLength;
+      if (bytes > limit) throw new Error("GitHub README exceeds the 256 KiB limit.");
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 async function request<T>(
@@ -257,7 +280,22 @@ async function request<T>(
     headers,
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    // README reads must not forward credentials to a redirected content URL.
+    redirect: options.boundedText === undefined ? "follow" : "error",
   });
+
+  if (options.boundedText !== undefined) {
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new GitHubApiError(response.status,
+        `GitHub README unavailable or access denied (HTTP ${response.status}).`);
+    }
+    return {
+      data: await readBoundedText(response, options.boundedText) as T,
+      headers: response.headers,
+      status: response.status,
+    };
+  }
 
   if (!response.ok && !(options.okStatuses ?? []).includes(response.status)) {
     const parsed = await parseBody(response);
@@ -454,6 +492,16 @@ export class GitHubApi {
       undefined,
       options,
     );
+  }
+
+  /** Reads only the selected repository's default-branch README, bounded to 256 KiB. */
+  async readReadme(owner: string, repo: string): Promise<string> {
+    const result = await this.#request<string>("GET",
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme`, {
+        headers: { Accept: "application/vnd.github.raw+json" },
+        boundedText: 256 * 1024,
+      });
+    return result.data;
   }
 
   async listRepos(options: {
