@@ -16,7 +16,7 @@ describe("GitHubApi.readReadme", () => {
     const [url, options] = fetch.mock.calls[0]!;
     expect(url).toBe("https://api.github.com/repos/serspace-org/serspace-mcp/readme");
     expect(options?.method).toBe("GET");
-    expect(options?.redirect).toBe("error");
+    expect(options?.redirect).toBe("manual");
     const headers = new Headers(options?.headers);
     expect(headers.get("Authorization")).toBe("Bearer test-token");
     expect(headers.get("Accept")).toBe("application/vnd.github.raw+json");
@@ -27,6 +27,17 @@ describe("GitHubApi.readReadme", () => {
     await api.readReadme("owner/other", "repo?ref=other");
     expect(fetch.mock.calls[0]?.[0]).toBe(
       "https://api.github.com/repos/owner%2Fother/repo%3Fref%3Dother/readme");
+  });
+
+  it.each([301, 302, 307, 308])("rejects HTTP %s without following redirects or exposing their target", async status => {
+    const { api, fetch } = apiReturning(new Response(null, {
+      status, headers: { Location: "https://other.example/private-content" },
+    }));
+    await expect(api.readReadme("owner", "repo")).rejects.toMatchObject({
+      status, message: `GitHub README unavailable or access denied (HTTP ${status}).`,
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0]?.[1]?.redirect).toBe("manual");
   });
 
   it.each([401, 403, 404, 429, 500])("propagates HTTP %s without exposing the response body", async status => {

@@ -281,7 +281,7 @@ async function request<T>(
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     // README reads must not forward credentials to a redirected content URL.
-    redirect: options.boundedText === undefined ? "follow" : "error",
+    redirect: options.boundedText === undefined ? "follow" : "manual",
   });
 
   if (options.boundedText !== undefined) {
