@@ -1,0 +1,105 @@
+# Fork-only: checks the shape of the history, which is the half of the patch-stack invariant that
+# `scripts/fork-workflows.test.ts` cannot see. That test reads workflow files; this reads commits.
+#
+# It exists because the invariant has failed twice in ways nothing caught:
+#   - #36 was merged into `serspace` as a merge commit, because the `Primary` ruleset required
+#     neither a linear history nor any status check.
+#   - The 2026-11-30 sync died on `fixup! ci: isolate fork automation...`, a `fixup!` commit that
+#     had been published to `serspace` and whose target had since moved. `--autosquash` in a runner
+#     has no way to resolve that, so every sync failed until the stack was folded by hand.
+#
+# Linear history is now a ruleset rule as well, which is the stronger guarantee -- but a ruleset is
+# repository state and does not survive a re-fork, and this file does. See docs/fork-automation.md.
+name: Fork guard
+
+on:
+  push:
+    branches: [serspace]
+  pull_request:
+  workflow_dispatch:
+
+# Only the newest head of a branch tells us anything, as ci.yml's group explains.
+concurrency:
+  group: fork-guard-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  history:
+    name: Patch stack shape
+    if: github.repository == 'serspace-org/cloudflare-os'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The real head, not the pull request's ephemeral merge commit: `refs/pull/N/merge` is itself
+      # a merge commit, so checking it out would fail the merge check below on every pull request.
+      # `fetch-depth: 0` because every check walks back to the upstream merge base.
+      - name: Check out the head commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/cloudflare/cloudflare-os.git
+          git fetch --no-tags --depth=200 upstream main
+
+      # A merge commit from an upstream sync interleaves fork and Cloudflare work; a merge commit
+      # from a fork pull request means the next sync has to replay a merge. Either one ends the
+      # ability to separate "our changes" from "Cloudflare's".
+      - name: Require a linear stack
+        run: |
+          merges="$(git rev-list --merges upstream/main..HEAD)"
+          if [ -n "$merges" ]; then
+            {
+              echo "## Merge commits in the stack"
+              echo
+              echo 'The stack must be `upstream/main` plus one commit per feature, replayed by'
+              echo 'rebase. Rebase onto upstream instead of merging it, and squash pull requests'
+              echo 'into one commit rather than merging them (docs/fork-automation.md).'
+              echo
+              git log --no-walk --format='- `%h` %s' $merges
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      # Without this the stack can drift onto a base that is no longer upstream's history at all,
+      # which is what a `git pull` on `serspace` after a sync force-push produces.
+      - name: Require upstream/main to be an ancestor
+        run: |
+          if ! git merge-base --is-ancestor upstream/main HEAD; then
+            {
+              echo "## Stack is not on top of upstream/main"
+              echo
+              echo "upstream/main \`$(git rev-parse --short upstream/main)\` is not an ancestor of"
+              echo "\`$(git rev-parse --short HEAD)\`. Rebase: \`pnpm sync:upstream\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      # Only on `serspace`. A `fixup!` on a pull request branch is ordinary work in progress -- the
+      # squash merge folds it. On `serspace` it is a live hazard: the sync workflow's
+      # `rebase -i --autosquash` will try to fold it, and if its target has moved since, the rebase
+      # conflicts inside a runner that cannot resolve it, blocking every later sync.
+      - name: Reject published fixup! and squash! commits
+        if: github.event_name != 'pull_request'
+        run: |
+          pending="$(git log --format='%h %s' upstream/main..HEAD | grep -E '^[0-9a-f]+ (fixup|squash)!' || true)"
+          if [ -n "$pending" ]; then
+            {
+              echo "## Unfolded fixup!/squash! commits on \`serspace\`"
+              echo
+              echo 'These must be folded before they are published, or the next sync'"'"'s'
+              echo '`rebase -i --autosquash` can conflict with no way to resolve it in CI:'
+              echo
+              echo "$pending" | sed 's/^/- `/; s/$/`/'
+              echo
+              echo 'Fold locally with `git rebase -i --autosquash upstream/main`, then'
+              echo '`git push --force-with-lease origin serspace`.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
