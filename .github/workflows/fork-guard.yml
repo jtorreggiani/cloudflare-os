@@ -8,8 +8,9 @@
 #     had been published to `serspace` and whose target had since moved. `--autosquash` in a runner
 #     has no way to resolve that, so every sync failed until the stack was folded by hand.
 #
-# Linear history is now a ruleset rule as well, which is the stronger guarantee -- but a ruleset is
-# repository state and does not survive a re-fork, and this file does. See docs/fork-automation.md.
+# Every check is measured from the merge base with `upstream/main`, not from upstream's head: a
+# fork that is behind upstream is in a normal state, so the checks have to mean the same thing
+# whether or not Cloudflare has pushed since the last sync. See docs/fork-automation.md.
 name: Fork guard
 
 on:
@@ -52,13 +53,17 @@ jobs:
         run: |
           git remote add upstream https://github.com/cloudflare/cloudflare-os.git
           git fetch --no-tags upstream main
+          # The point the stack sits on, which is where every check below starts. The merge base
+          # rather than `upstream/main` itself, so the checks mean the same thing whether or not
+          # upstream has moved on since the last sync.
+          echo "BASE=$(git merge-base upstream/main HEAD)" >> "$GITHUB_ENV"
 
       # A merge commit from an upstream sync interleaves fork and Cloudflare work; a merge commit
       # from a fork pull request means the next sync has to replay a merge. Either one ends the
       # ability to separate "our changes" from "Cloudflare's".
       - name: Require a linear stack
         run: |
-          merges="$(git rev-list --merges upstream/main..HEAD)"
+          merges="$(git rev-list --merges "$BASE"..HEAD)"
           if [ -n "$merges" ]; then
             {
               echo "## Merge commits in the stack"
@@ -72,19 +77,19 @@ jobs:
             exit 1
           fi
 
-      # Without this the stack can drift onto a base that is no longer upstream's history at all,
-      # which is what a `git pull` on `serspace` after a sync force-push produces.
-      - name: Require upstream/main to be an ancestor
+      # Deliberately NOT asserted: that `upstream/main` is an ancestor of HEAD. That holds only in
+      # the moments after a sync -- Cloudflare pushes constantly, and a fork that is behind
+      # upstream is in a normal state, not a broken one. Asserting it made this guard fail on its
+      # own first pull request, with upstream one commit ahead. Drift is reported, not enforced;
+      # `sync-upstream.yml` is what closes it, and it establishes the ancestry by construction.
+      - name: Report drift from upstream
         run: |
-          if ! git merge-base --is-ancestor upstream/main HEAD; then
-            {
-              echo "## Stack is not on top of upstream/main"
-              echo
-              echo "upstream/main \`$(git rev-parse --short upstream/main)\` is not an ancestor of"
-              echo "\`$(git rev-parse --short HEAD)\`. Rebase: \`pnpm sync:upstream\`."
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
+          behind="$(git rev-list --count HEAD..upstream/main)"
+          {
+            echo "Stack base: \`$(git rev-parse --short "$BASE")\`"
+            echo "Fork commits: $(git rev-list --count "$BASE"..HEAD)"
+            echo "Behind upstream/main (\`$(git rev-parse --short upstream/main)\`): $behind commits"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Only on `serspace`. A `fixup!` on a pull request branch is ordinary work in progress -- the
       # squash merge folds it. On `serspace` it is a live hazard: the sync workflow's
@@ -93,7 +98,7 @@ jobs:
       - name: Reject published fixup! and squash! commits
         if: github.event_name != 'pull_request'
         run: |
-          pending="$(git log --format='%h %s' upstream/main..HEAD | grep -E '^[0-9a-f]+ (fixup|squash)!' || true)"
+          pending="$(git log --format='%h %s' "$BASE"..HEAD | grep -E '^[0-9a-f]+ (fixup|squash)!' || true)"
           if [ -n "$pending" ]; then
             {
               echo "## Unfolded fixup!/squash! commits on \`serspace\`"
