@@ -43,10 +43,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # No `--depth`: fetching shallow into the full checkout above writes a `.git/shallow`
+      # boundary that truncates the parents Git needs to compute ancestry, and
+      # `merge-base --is-ancestor` then reports false for a commit that plainly is an ancestor.
+      # The fetch is cheap regardless -- `serspace` descends from upstream/main, so the objects
+      # are already in the store and this only moves the ref.
       - name: Fetch upstream
         run: |
           git remote add upstream https://github.com/cloudflare/cloudflare-os.git
-          git fetch --no-tags --depth=200 upstream main
+          git fetch --no-tags upstream main
 
       # A merge commit from an upstream sync interleaves fork and Cloudflare work; a merge commit
       # from a fork pull request means the next sync has to replay a merge. Either one ends the
