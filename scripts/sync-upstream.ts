@@ -23,8 +23,14 @@ const RESOLVER_CONTRACT = ".github/sync-resolver.md";
 // (docs/ai-gateway-billing.md) and like bonk.yml's agent, rather than straight at a provider.
 const GATEWAY_PROVIDER = "cloudflare-ai-gateway";
 const DEFAULT_RESOLVER_MODEL = `${GATEWAY_PROVIDER}/claude-opus-5`;
-// opencode reads the gateway's account, gateway name and token from these.
-const GATEWAY_ENV = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "CLOUDFLARE_API_TOKEN"];
+// opencode reads the gateway's account, gateway name and token from these. Named reads, not
+// `process.env[name]`: scripts/env-passthrough.test.ts inventories the workspace's env surface by
+// name, and a dynamic lookup would hide these from it.
+const gatewayCredentials = () => [
+  ["CLOUDFLARE_ACCOUNT_ID", process.env.CLOUDFLARE_ACCOUNT_ID],
+  ["CLOUDFLARE_GATEWAY_ID", process.env.CLOUDFLARE_GATEWAY_ID],
+  ["CLOUDFLARE_API_TOKEN", process.env.CLOUDFLARE_API_TOKEN],
+] as const;
 const RESOLVER_TIMEOUT_MINUTES = 45;
 
 // A pull request must target the fork. `gh` with no default repository picks a remote on its
@@ -72,7 +78,7 @@ Finish this rebase in the worktree above. Push nothing.`;
   if (!command && model.startsWith(`${GATEWAY_PROVIDER}/`)) {
     // Fail here rather than let opencode fail mid-rebase with a provider error: a missing gateway
     // credential is a repository-configuration problem, not a conflict anyone should debug.
-    const missing = GATEWAY_ENV.filter((name) => !process.env[name]);
+    const missing = gatewayCredentials().filter(([, value]) => !value).map(([name]) => name);
     if (missing.length > 0) {
       throw new Error(`${model} needs the AI Gateway credentials in the environment; missing: ` +
         `${missing.join(", ")}. See docs/fork-automation.md. To use another provider or agent, ` +

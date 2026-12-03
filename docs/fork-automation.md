@@ -137,6 +137,11 @@ missing one fails with a configuration error rather than an opencode provider er
 Routing through the gateway also means the usage shows up in the fork's gateway logs and billing
 alongside everything else, instead of on a separate provider account.
 
+The resolve job checks out the ref it was dispatched on, not `serspace`: the stack it rebases is
+read from the remote either way, so the checkout only supplies the tooling and the contract. Running
+**Sync upstream** → `mode=resolve` on a branch is therefore how a change to the resolver gets tested
+in the environment that will run it, and dispatching it on `serspace` is the ordinary sync.
+
 Locally, `pnpm sync:upstream --resolve` runs the same path in the disposable worktree, so a local
 resolution and a CI one produce the same history. It implies `--prepare`; add `--pr` to publish.
 `SYNC_RESOLVER_COMMAND` replaces the whole agent invocation (this is also how

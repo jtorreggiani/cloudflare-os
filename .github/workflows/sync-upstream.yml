@@ -125,10 +125,14 @@ jobs:
       pull-requests: write
       actions: write
     steps:
-      - name: Check out serspace
+      # The dispatched ref, not `serspace`: this checkout supplies the tooling and the resolver
+      # contract, while the stack being rebased is read from the remote (origin/serspace onto
+      # upstream/main) regardless of what is checked out. So dispatching this on a branch is how
+      # you test or iterate on the resolver, and dispatching it on `serspace` -- the default --
+      # is the ordinary sync. Only someone with write access can dispatch a workflow at all.
+      - name: Check out the dispatched ref
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: serspace
           fetch-depth: 0
 
       - name: Fetch upstream
@@ -139,6 +143,7 @@ jobs:
           # as a local sync; `git rebase --continue` refuses to run without one.
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "Resolver tooling from \`$GITHUB_REF_NAME\`." >> "$GITHUB_STEP_SUMMARY"
 
       # scripts/sync-upstream.ts runs under plain node with no dependencies installed, and the
       # agent is told not to install any: this job resolves text, and ci.yml on the candidate
