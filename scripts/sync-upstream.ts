@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -15,6 +15,13 @@ import { parseArgs } from "node:util";
 const DEFAULT_BASE = "refs/remotes/origin/serspace";
 const DEFAULT_UPSTREAM = "refs/remotes/upstream/main";
 
+// --resolve hands a conflicted rebase to an AI agent instead of aborting. The agent gets the
+// committed contract below and the stopped worktree; everything it produces is then checked
+// mechanically here, because the agent's own report is not evidence. See docs/fork-automation.md.
+const RESOLVER_CONTRACT = ".github/sync-resolver.md";
+const DEFAULT_RESOLVER_MODEL = "anthropic/claude-opus-5";
+const RESOLVER_TIMEOUT_MINUTES = 45;
+
 // A pull request must target the fork. `gh` with no default repository picks a remote on its
 // own, and this repository has an `upstream` remote, so every gh call passes --repo explicitly.
 function originSlug(url: string) {
@@ -25,11 +32,89 @@ function originSlug(url: string) {
   return slug;
 }
 
+interface Resolution {
+  model: string;
+  conflicts: string[];
+  rangeDiff?: string;
+}
+
+const subjects = (log: string) => log.split("\n").filter(Boolean);
+
+// Runs the resolver agent inside the stopped worktree. Nothing here decides whether the result is
+// acceptable: main() verifies the stack the agent produced. The agent can read and write the
+// checkout, so a resolved candidate is reviewed before it is trusted, never promoted on its word.
+function runResolver(context: {
+  root: string; tree: string; hooks: string;
+  base: string; upstream: string; stopped: string; conflicts: string;
+}) {
+  const contract = join(context.root, RESOLVER_CONTRACT);
+  if (!existsSync(contract)) throw new Error(`Missing the resolver contract: ${contract}`);
+  const prompt = `${readFileSync(contract, "utf8")}
+## This rebase
+
+- Worktree: ${context.tree}
+- Fork stack: ${context.base}
+- Upstream: ${context.upstream}
+- Stopped at: ${context.stopped || "unknown"}
+- Conflicted files:
+${context.conflicts.split("\n").map((file) => `  - ${file}`).join("\n")}
+
+Finish this rebase in the worktree above. Push nothing.`;
+  const model = process.env.SYNC_RESOLVER_MODEL || DEFAULT_RESOLVER_MODEL;
+  // An override is how the regression tests drive this without a model, and how an operator
+  // swaps the agent. It replaces the whole invocation, so it also owns its own hardening.
+  const command = process.env.SYNC_RESOLVER_COMMAND;
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    // `git rebase --continue` must not open an editor, and the agent's own git calls need the
+    // same hook, signing and rerere settings this script uses for its own.
+    GIT_EDITOR: "true",
+    GIT_SEQUENCE_EDITOR: "true",
+    GIT_CONFIG_COUNT: "3",
+    GIT_CONFIG_KEY_0: "rerere.enabled",
+    GIT_CONFIG_VALUE_0: "false",
+    GIT_CONFIG_KEY_1: "core.hooksPath",
+    GIT_CONFIG_VALUE_1: context.hooks,
+    GIT_CONFIG_KEY_2: "commit.gpgsign",
+    GIT_CONFIG_VALUE_2: "false",
+    // Nobody can answer a prompt in CI, so denied is the only safe answer, and the checkout is
+    // the only directory the agent has any business in.
+    OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT ?? JSON.stringify({
+      permission: {
+        external_directory: { "*": "deny", [`${context.root}/**`]: "allow" },
+        question: "deny",
+        doom_loop: "deny",
+      },
+    }),
+    SYNC_RESOLVER_PROMPT: prompt,
+  };
+  const options = {
+    cwd: context.tree,
+    env,
+    stdio: "inherit" as const,
+    timeout: RESOLVER_TIMEOUT_MINUTES * 60_000,
+  };
+  console.log(`Resolver: ${command ?? `opencode run --model ${model}`}`);
+  const result = command
+    ? spawnSync(command, { ...options, shell: true })
+    : spawnSync("opencode", ["run", "--model", model, prompt], options);
+  if (result.error) {
+    throw new Error(`The resolver could not be run (${command ?? "opencode"}): ${result.error.message}`);
+  }
+  // A non-zero exit is not the verdict either way; the rebase state below is.
+  if (result.status !== 0) {
+    console.error(`The resolver exited with status ${result.status}; verifying the rebase anyway.`);
+  }
+  return command ?? `opencode/${model}`;
+}
+
 function main() {
   const { values } = parseArgs({ options: {
     repo: { type: "string", default: "." },
     prepare: { type: "boolean", default: false },
     pr: { type: "boolean", default: false },
+    resolve: { type: "boolean", default: false },
     base: { type: "string" },
     upstream: { type: "string" },
     "no-fetch": { type: "boolean", default: false },
@@ -39,16 +124,20 @@ function main() {
     console.log("Usage: node scripts/sync-upstream.ts [options]\n" +
       "Replay the origin/serspace patch stack onto upstream/main in an isolated worktree.\n\n" +
       "  --prepare        keep the rebased branch and worktree on success (local only)\n" +
+      "  --resolve        implies --prepare; on conflicts run the resolver agent in the stopped\n" +
+      "                   worktree, then verify the stack it produced. Never pushes serspace.\n" +
       "  --pr             implies --prepare; on success push the candidate branch and open a\n" +
       "                   pull request for review and CI. Never pushes serspace. Needs gh.\n" +
       "  --base REF       rehearse from REF instead of " + DEFAULT_BASE + "\n" +
       "  --upstream REF   rehearse onto REF instead of " + DEFAULT_UPSTREAM + "\n" +
       "  --no-fetch       use existing remote-tracking refs (possibly stale)\n" +
       "  --repo PATH      operate on another checkout\n\n" +
-      "Exit codes: 0 up to date or clean, 1 rebase conflicts, 2 configuration/usage error.");
+      "Exit codes: 0 up to date or clean, 1 rebase conflicts or a rejected resolution,\n" +
+      "2 configuration/usage error.");
     return;
   }
-  const prepare = values.prepare || values.pr;
+  // A resolved candidate nobody can review is worthless, so --resolve always keeps the branch.
+  const prepare = values.prepare || values.pr || values.resolve;
   const repo = resolve(values.repo);
   const git = (cwd: string, args: string[], allowed = [0]) => {
     const result = spawnSync("git", ["-C", cwd, ...args], {
@@ -105,16 +194,22 @@ function main() {
     return;
   }
   // A missing common ancestor is an error, not permission to replay onto an unrelated history.
-  git(root, ["merge-base", base, upstream]);
-  const branch = `sync/cloudflare-${base.slice(0, 8)}-${upstream.slice(0, 8)}`;
-  // The candidate is always a sync branch; this script must never be able to move serspace.
-  if (!branch.startsWith("sync/cloudflare-")) throw new Error(`Refusing to use branch: ${branch}`);
+  const mergeBase = git(root, ["merge-base", base, upstream]).output;
   const worktrees = join(root, ".worktrees");
-  const destination = join(worktrees, branch.replace("/", "-"));
-  if (prepare && (existsSync(destination) ||
-    git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], [0, 1]).status === 0)) {
-    throw new Error(`Refusing to overwrite existing branch/worktree: ${branch}, ${destination}`);
-  }
+  const candidate = `sync/cloudflare-${base.slice(0, 8)}-${upstream.slice(0, 8)}`;
+  // The candidate is always a sync branch; this script must never be able to move serspace. A
+  // resolved candidate takes a suffixed name, so it can never overwrite a hand-made one either.
+  const claim = (name: string) => {
+    if (!name.startsWith("sync/cloudflare-")) throw new Error(`Refusing to use branch: ${name}`);
+    const path = join(worktrees, name.replace("/", "-"));
+    if (prepare && (existsSync(path) ||
+      git(root, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`], [0, 1]).status === 0)) {
+      throw new Error(`Refusing to overwrite existing branch/worktree: ${name}, ${path}`);
+    }
+    return path;
+  };
+  let branch = candidate;
+  let destination = claim(branch);
   mkdirSync(worktrees, { recursive: true });
   const scratch = mkdtempSync(join(worktrees, "sync-check-"));
   const hooks = join(scratch, "empty-hooks");
@@ -128,16 +223,47 @@ function main() {
     git(root, [...quiet, "worktree", "add", "--detach", tree, base]);
     added = true;
     const stackBefore = git(tree, ["rev-list", "--count", `${upstream}..HEAD`]).output;
+    const subjectsBefore = subjects(git(tree, ["log", "--format=%s", `${upstream}..HEAD`]).output);
+    let resolution: Resolution | undefined;
     const rebase = git(tree, [...quiet, "rebase", "-i", "--autosquash", upstream], [0, 1]);
     if (rebase.status !== 0) {
       const conflicts = git(tree, ["diff", "--name-only", "--diff-filter=U"]).output;
       const stopped = git(tree, ["log", "-1", "--format=%h %s", "REBASE_HEAD"], [0, 128]).output;
-      git(tree, [...quiet, "rebase", "--abort"], [0, 1, 128]);
-      if (!conflicts) throw new Error(`Rebase failed without file conflicts:\n${rebase.output}`);
-      console.error(`Rebase conflicts; nothing pushed and no branch kept.\nStopped at: ${stopped || "unknown"}\n${conflicts}`);
-      console.error("Resolve inside the topic commit the rebase stops on, so the fix stays part of that patch.");
-      process.exitCode = 1;
-      return;
+      if (!conflicts) {
+        git(tree, [...quiet, "rebase", "--abort"], [0, 1, 128]);
+        throw new Error(`Rebase failed without file conflicts:\n${rebase.output}`);
+      }
+      if (!values.resolve) {
+        git(tree, [...quiet, "rebase", "--abort"], [0, 1, 128]);
+        console.error(`Rebase conflicts; nothing pushed and no branch kept.\nStopped at: ${stopped || "unknown"}\n${conflicts}`);
+        console.error("Resolve inside the topic commit the rebase stops on, so the fix stays part of that patch.");
+        console.error("To have the resolver agent attempt it instead, re-run with --resolve.");
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Rebase conflicts; handing the stopped rebase to the resolver.\n` +
+        `Stopped at: ${stopped || "unknown"}\n${conflicts}`);
+      const model = runResolver({ root, tree, hooks, base, upstream, stopped, conflicts });
+      // What the agent says it did is not evidence. The rebase state is: it has to be finished,
+      // with every resolution committed into the topic commit the rebase stopped on.
+      const unfinished = ["rebase-merge", "rebase-apply"].some((dir) =>
+        existsSync(resolve(tree, git(tree, ["rev-parse", "--git-path", dir]).output)));
+      if (unfinished) {
+        const left = git(tree, ["diff", "--name-only", "--diff-filter=U"]).output;
+        git(tree, [...quiet, "rebase", "--abort"], [0, 1, 128]);
+        console.error("The resolver left the rebase unfinished; nothing pushed and no branch kept." +
+          (left ? `\nStill conflicted:\n${left}` : ""));
+        process.exitCode = 1;
+        return;
+      }
+      const dirty = git(tree, ["status", "--porcelain"]).output;
+      if (dirty) {
+        console.error(`The resolver finished the rebase but left uncommitted changes:\n${dirty}`);
+        console.error("Every resolution belongs inside the topic commit the rebase stopped on.");
+        process.exitCode = 1;
+        return;
+      }
+      resolution = { model, conflicts: subjects(conflicts) };
     }
     // The replayed stack must sit directly on upstream, with no merge commits reintroduced.
     git(tree, ["merge-base", "--is-ancestor", upstream, "HEAD"]);
@@ -145,7 +271,36 @@ function main() {
     if (merges) throw new Error(`Rebased stack contains merge commits:\n${merges}`);
     const stack = git(tree, ["log", "--format=%h %s", `${upstream}..HEAD`]).output;
     const stackAfter = git(tree, ["rev-list", "--count", `${upstream}..HEAD`]).output;
-    console.log("Clean rebase. This does not establish build or test compatibility.");
+    // Autosquash folds `fixup!` commits into their topic commit and changes nothing else, so the
+    // subjects that survive are exactly the non-fixup ones. A resolution that loses one has
+    // dropped a fork feature -- the failure a clean-looking rebase hides best.
+    const expected = subjectsBefore.filter((subject) => !/^(fixup|squash|amend)! /.test(subject));
+    const actual = subjects(git(tree, ["log", "--format=%s", `${upstream}..HEAD`]).output);
+    if (expected.join("\n") !== actual.join("\n")) {
+      const report = `Expected the stack to keep:\n${expected.map((s) => `- ${s}`).join("\n")}\n` +
+        `Got:\n${actual.map((s) => `- ${s}`).join("\n") || "- (nothing)"}`;
+      if (resolution) {
+        console.error(`The resolved stack does not preserve the fork's commits.\n${report}`);
+        console.error("Nothing pushed and no branch kept. Resolve this one by hand.");
+        process.exitCode = 1;
+        return;
+      }
+      // On a clean rebase this means upstream absorbed a fork commit, which is worth seeing but
+      // is not a reason to fail the sync.
+      console.log(`Note: the replayed stack does not match the fork's commits.\n${report}`);
+    }
+    if (resolution) {
+      // The per-commit diff of what the agent actually changed, which is what a reviewer needs.
+      resolution.rangeDiff = git(tree,
+        ["range-diff", "--no-color", `${mergeBase}..${base}`, `${upstream}..HEAD`], [0, 1]).output;
+      console.log(`Resolved rebase (${resolution.model}). A resolution is not a review: read the\n` +
+        "range-diff and the candidate's CI before promoting anything.");
+      // A resolved candidate must never be mistaken for a clean one, in review or on the remote.
+      branch = `${candidate}-resolved`;
+      destination = claim(branch);
+    } else {
+      console.log("Clean rebase. This does not establish build or test compatibility.");
+    }
     console.log(`Stack on upstream (${stackBefore} commits before, ${stackAfter} after autosquash):\n${stack}`);
     if (!prepare) {
       console.log("Check only; no branch kept. Use --prepare to keep a local candidate, --pr to publish one.");
@@ -176,9 +331,12 @@ function main() {
       console.log(`Pull request already open, updated by the push: ${existing}`);
       return;
     }
+    const title = resolution
+      ? `sync: cloudflare/cloudflare-os main into the serspace stack (conflicts resolved by ${resolution.model})`
+      : `sync: cloudflare/cloudflare-os main into the serspace stack`;
     const url = gh(["pr", "create", "--base", "serspace", "--head", branch,
-      "--title", `sync: cloudflare/cloudflare-os main into the serspace stack`,
-      "--body", prBody({ base, upstream, branch, stack, stackBefore, stackAfter })]);
+      "--title", title,
+      "--body", prBody({ base, upstream, branch, stack, stackBefore, stackAfter, resolution })]);
     console.log(`Opened: ${url}`);
     console.log("This pull request is for review and CI. Do not merge it: merging would add a merge\n" +
       "commit to serspace. Promote a green candidate with Actions -> Sync upstream -> mode=apply,\n" +
@@ -189,13 +347,19 @@ function main() {
   }
 }
 
+// Caps the range-diff embedded in a pull request body. The whole diff is in the run's log; the
+// body needs enough for a reviewer to see what the agent decided, not a second copy of the branch.
+const RANGE_DIFF_LINES = 200;
+
 function prBody(sync: {
-  base: string; upstream: string; branch: string; stack: string; stackBefore: string; stackAfter: string;
+  base: string; upstream: string; branch: string; stack: string; stackBefore: string;
+  stackAfter: string; resolution?: Resolution;
 }) {
   const folded = sync.stackBefore === sync.stackAfter
     ? ""
     : `\n\`--autosquash\` folded ${Number(sync.stackBefore) - Number(sync.stackAfter)} \`fixup!\` ` +
       `commit(s): ${sync.stackBefore} commits before, ${sync.stackAfter} after.\n`;
+  const resolved = sync.resolution ? resolvedSection(sync.resolution) : "";
   return `Rebases the serspace patch stack onto \`cloudflare/cloudflare-os\` main.
 
 | | |
@@ -209,8 +373,8 @@ Replayed stack, now sitting directly on upstream:
 \`\`\`
 ${sync.stack}
 \`\`\`
-${folded}
-The rebase was clean and the result has no merge commits, which is not the same as build or
+${folded}${resolved}
+The rebase has no merge commits and keeps every fork commit, which is not the same as build or
 test compatibility — that is what this pull request's CI is for.
 
 ## Do not merge this
@@ -222,6 +386,34 @@ Actions → **Sync upstream** → \`mode=apply\`, or
 this and tell everyone to \`git fetch && git reset --hard origin/serspace\`.
 
 See \`docs/fork-automation.md\`.`;
+}
+
+function resolvedSection(resolution: Resolution) {
+  const lines = resolution.rangeDiff?.split("\n") ?? [];
+  const shown = lines.slice(0, RANGE_DIFF_LINES).join("\n");
+  const elided = lines.length > RANGE_DIFF_LINES
+    ? `\n... ${lines.length - RANGE_DIFF_LINES} more lines; see the workflow run's log.`
+    : "";
+  return `
+## Conflicts were resolved by \`${resolution.model}\`, not by a person
+
+The rebase conflicted and an agent resolved it under \`.github/sync-resolver.md\`. **Read the
+resolution before trusting this candidate.** Green CI says the result builds and passes tests; it
+does not say the agent kept the fork's intent, and a plausible-looking resolution that quietly
+drops a fork behaviour is exactly what this needs a human for.
+
+Conflicted files:
+
+${resolution.conflicts.map((file) => `- \`${file}\``).join("\n")}
+
+<details><summary>Per-commit range-diff against the pre-rebase stack</summary>
+
+\`\`\`
+${shown}${elided}
+\`\`\`
+
+</details>
+`;
 }
 
 try {

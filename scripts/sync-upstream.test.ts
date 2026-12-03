@@ -22,6 +22,9 @@ function fixture(t: { after: (fn: () => void) => void }) {
   git("config", "commit.gpgsign", "false");
   writeFileSync(join(repo, ".gitignore"), ".worktrees/\n");
   writeFileSync(join(repo, "shared.txt"), "base\n");
+  // --resolve reads the committed resolver contract and refuses to run without it.
+  mkdirSync(join(repo, ".github"));
+  writeFileSync(join(repo, ".github", "sync-resolver.md"), "Finish the rebase.\n");
   git("add", ".");
   git("commit", "-m", "base");
   const base = git("rev-parse", "HEAD");
@@ -288,4 +291,106 @@ test("pr pushes nothing when the rebase conflicts", (t) => {
   assert.equal(spawnSync("git", ["-C", bare, "branch"], { encoding: "utf8" }).stdout.trim(), "");
   assert.deepEqual(recorded().map((c) => c.trim()), ["auth status"]);
   assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+// --resolve runs whatever SYNC_RESOLVER_COMMAND names inside the stopped worktree, so the tests
+// drive the real conflict path with a shell script standing in for the agent. The resolution is
+// verified mechanically either way, which is the behaviour worth pinning here.
+function resolving(repo: string, resolver: string) {
+  return (...args: string[]) => spawnSync(process.execPath, [script, "--repo", repo, ...args], {
+    encoding: "utf8",
+    env: { ...process.env, SYNC_RESOLVER_COMMAND: resolver },
+  });
+}
+
+test("resolve finishes a conflicted rebase inside the topic commit it stopped on", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { upstream } = diverge(true);
+  const run = resolving(repo,
+    "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue");
+  const result = run("--no-fetch", "--resolve");
+  assert.equal(result.status, 0, result.stderr);
+  // --resolve implies --prepare, and a resolved candidate is named so it cannot be mistaken for
+  // a clean one.
+  const branch = result.stdout.match(/Prepared branch: (.+)/)?.[1];
+  assert.ok(branch, result.stdout);
+  assert.match(branch, /-resolved$/);
+  assert.match(result.stdout, /Resolved rebase/);
+  // The fix landed in the fork commit, not in a commit of its own on top.
+  assert.equal(git("log", "--format=%s", `${upstream}..${branch}`), "fork customization");
+  assert.equal(git("rev-parse", `${branch}^1`), upstream);
+  const tree = result.stdout.match(/Worktree: (.+)/)?.[1];
+  assert.ok(tree);
+  assert.equal(readFileSync(join(tree, "shared.txt"), "utf8"), "fork\nupstream\n");
+});
+
+test("resolve keeps nothing when the resolver leaves the rebase unfinished", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  const result = resolving(repo, "exit 1")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /left the rebase unfinished/);
+  assert.match(result.stderr, /^Still conflicted:\nshared.txt$/m);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+  assert.doesNotMatch(git("branch", "--format=%(refname)"), /sync\//);
+});
+
+test("resolve rejects a resolution that drops a fork commit", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  // `--skip` is the shortest way to a clean, merge-free, upstream-based stack that has silently
+  // thrown the fork's feature away.
+  const result = resolving(repo, "git rebase --skip")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /does not preserve the fork's commits/);
+  assert.match(result.stderr, /- fork customization/);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+test("resolve rejects a resolution that leaves uncommitted changes", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  const { fork } = diverge(true);
+  const result = resolving(repo,
+    "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue &&" +
+    " printf 'stray\\n' > shared.txt")("--no-fetch", "--resolve");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /left uncommitted changes/);
+  assert.equal(git("rev-parse", "HEAD"), fork);
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});
+
+test("a conflict without --resolve points at the resolver instead of running it", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const result = resolving(repo, "exit 77")("--no-fetch");
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /re-run with --resolve/);
+  assert.doesNotMatch(result.stdout, /Resolver:/);
+  assert.equal(git("status", "--porcelain"), "");
+});
+
+test("pr marks a resolved candidate as resolved, in the branch and the pull request", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const { bare, stub, recorded, path } = publishable(repo, git, t);
+  stub(ghStub());
+  const result = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--pr", "--resolve"], {
+    encoding: "utf8",
+    env: {
+      ...process.env, ...path,
+      SYNC_RESOLVER_COMMAND:
+        "printf 'fork\\nupstream\\n' > shared.txt && git add shared.txt && git rebase --continue",
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const branch = result.stdout.match(/Prepared branch: (.+)/)?.[1];
+  assert.ok(branch, result.stdout);
+  assert.match(branch, /-resolved$/);
+  const remote = spawnSync("git", ["-C", bare, "branch", "--format=%(refname:short)"], { encoding: "utf8" }).stdout;
+  assert.deepEqual(remote.trim().split("\n"), [branch]);
+  assert.ok(recorded().some((c) => c.includes(`pr create --base serspace --head ${branch}`)), recorded().join(" | "));
+  assert.match(result.stdout, /Do not merge it/);
 });

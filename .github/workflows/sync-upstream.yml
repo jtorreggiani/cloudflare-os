@@ -6,16 +6,21 @@ name: Sync upstream
 # and dispatch CI on it. serspace is not touched; promote by re-running with mode=apply.
 # mode=apply: same rebase, then force-push serspace (with lease) and dispatch CI on it.
 #
-# Conflicts are never auto-resolved: the run fails with the stopped commit and conflicted
-# files in the job summary, and the stack is resolved locally (see docs/fork-automation.md).
+# mode=resolve: same rebase, but a conflict is handed to an AI agent (opencode) under the
+# committed contract in .github/sync-resolver.md. The agent's result is verified mechanically --
+# no merge commits, every fork commit still present, nothing uncommitted -- and published as a
+# `sync/cloudflare-*-resolved` branch and a pull request for review. It never touches serspace.
+#
+# In check and apply modes conflicts are never auto-resolved: the run fails with the stopped
+# commit and conflicted files in the job summary (see docs/fork-automation.md).
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check: push a sync branch only. apply: force-push serspace."
+        description: "check: push a sync branch. apply: force-push serspace. resolve: let an agent fix conflicts and open a PR."
         type: choice
-        options: [check, apply]
+        options: [check, apply, resolve]
         default: check
 
 permissions:
@@ -25,7 +30,7 @@ permissions:
 jobs:
   rebase:
     name: Rebase stack onto upstream
-    if: github.repository == 'serspace-org/cloudflare-os'
+    if: github.repository == 'serspace-org/cloudflare-os' && inputs.mode != 'resolve'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -101,4 +106,98 @@ jobs:
             echo "## serspace updated"
             echo
             echo 'Team: `git fetch && git reset --hard origin/serspace`.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Separate job, not a step on the one above: it needs a Node runtime, the agent's credentials,
+  # and permission to open a pull request, none of which belong on the plain rebase path.
+  resolve:
+    name: Resolve conflicts with an agent
+    if: github.repository == 'serspace-org/cloudflare-os' && inputs.mode == 'resolve'
+    runs-on: ubuntu-latest
+    # The agent gets a long leash for a hard rebase, but not an unbounded one.
+    timeout-minutes: 60
+    concurrency:
+      # Two agents resolving the same stack would publish candidates over each other.
+      group: sync-upstream-resolve
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Check out serspace
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: serspace
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/cloudflare/cloudflare-os.git
+          git fetch --no-tags upstream main
+          # The replayed commits keep their authors and take this identity as committer, the same
+          # as a local sync; `git rebase --continue` refuses to run without one.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # scripts/sync-upstream.ts runs under plain node with no dependencies installed, and the
+      # agent is told not to install any: this job resolves text, and ci.yml on the candidate
+      # branch is what establishes that the result builds and passes.
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.19.0"
+
+      - name: Install opencode
+        env:
+          # Pinned, as in bonk.yml: an agent runner is not something to float on a tag.
+          OPENCODE_VERSION: "1.19.6"
+        run: |
+          curl -fsSL https://opencode.ai/install | VERSION="$OPENCODE_VERSION" bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Rebase, resolve and open a pull request
+        id: resolve
+        env:
+          # Fork-owned credentials. Bonk's OIDC path belongs to Cloudflare and is unavailable here.
+          ANTHROPIC_API_KEY: ${{ secrets.SYNC_RESOLVER_ANTHROPIC_API_KEY }}
+          SYNC_RESOLVER_MODEL: ${{ vars.SYNC_RESOLVER_MODEL }}
+          # The script pushes only `sync/cloudflare-*` and opens the pull request with gh.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          # Log outside the checkout: the agent works in that tree and has no business reading
+          # this, and a stray untracked file in the repository root is noise either way.
+          log="$RUNNER_TEMP/resolve.log"
+          node scripts/sync-upstream.ts --resolve --pr 2>&1 | tee "$log"
+          branch="$(sed -n 's/^Prepared branch: //p' "$log" | tail -1)"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Dispatch CI on the resolved candidate
+        if: steps.resolve.outputs.branch != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          branch="${{ steps.resolve.outputs.branch }}"
+          # Pushes made with GITHUB_TOKEN do not trigger push workflows; dispatch CI explicitly.
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"
+          {
+            echo "## Conflicts resolved by an agent"
+            echo
+            echo "Candidate: \`$branch\`. CI dispatched."
+            echo
+            echo 'Read the resolution before promoting it. Green CI proves the result builds; it'
+            echo 'does not prove the agent kept the fork'"'"'s intent. Promote a reviewed, green'
+            echo 'candidate with mode=apply, then close the pull request.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report a failed resolution
+        if: failure()
+        run: |
+          {
+            echo "## The agent did not produce a usable candidate"
+            echo
+            echo 'Nothing was pushed. The log above says which check rejected the resolution'
+            echo '(unfinished rebase, a dropped fork commit, uncommitted changes, or a refusal).'
+            echo 'Resolve this sync by hand: see docs/fork-automation.md.'
           } >> "$GITHUB_STEP_SUMMARY"

@@ -25,7 +25,7 @@ enforces both.
 | `preview.yml` | Upstream-only deployment infrastructure. | `workflow_dispatch` only — upstream's nightly sweep cron is dropped. |
 | `workshop-evals.yml` | Upstream-only paid inference and reporting. | `workflow_dispatch` only (as upstream). |
 | `workshop-evals-pr.yml` | Upstream-only paid inference and reporting. | **As upstream.** Reviewed exception: its two duplicated `paths:` lists move whenever upstream adds an eval-relevant source path, and rewriting them here would conflict on every sync for a list the fork does not care about. Reachable only by a fork pull request touching those paths; every job carries the guard. |
-| `sync-upstream.yml` | Fork-only triggered rebase of the serspace patch stack onto upstream main. | `workflow_dispatch` only, guarded to `serspace-org/cloudflare-os`. |
+| `sync-upstream.yml` | Fork-only triggered rebase of the serspace patch stack onto upstream main, including the agent-assisted conflict resolution in [Resolving conflicts with an agent](#resolving-conflicts-with-an-agent). | `workflow_dispatch` only, both jobs guarded to `serspace-org/cloudflare-os`. |
 
 ## The patch-stack invariant
 
@@ -59,13 +59,77 @@ The **Sync upstream** workflow (Actions → Sync upstream → Run workflow) perf
 - **mode=apply**: repeats the rebase and force-pushes `serspace` (with a lease on the commit it
   started from, so a concurrent push aborts it), then dispatches CI on `serspace`. Everyone must
   then `git fetch && git reset --hard origin/serspace`.
+- **mode=resolve**: on a conflict, hands the stopped rebase to an agent and publishes the result
+  as a reviewable candidate. See [Resolving conflicts with an
+  agent](#resolving-conflicts-with-an-agent).
 
-The workflow never resolves conflicts: a conflicted rebase fails with the stopped commit and the
-conflicted files in the job summary. Resolve locally — `git fetch upstream && git rebase -i
---autosquash upstream/main`, fix inside the topic commit the rebase stops on so the resolution
-becomes part of that patch, run the affected tests, and `git push --force-with-lease origin
-serspace`. Keep `rerere` out of rebases (`-c rerere.enabled=false`): stale recorded resolutions
-from old merge-based syncs can silently revert fork changes.
+In check and apply modes the workflow never resolves conflicts: a conflicted rebase fails with the
+stopped commit and the conflicted files in the job summary. Resolve locally — `git fetch upstream
+&& git rebase -i --autosquash upstream/main`, fix inside the topic commit the rebase stops on so
+the resolution becomes part of that patch, run the affected tests, and `git push
+--force-with-lease origin serspace`. Keep `rerere` out of rebases (`-c rerere.enabled=false`):
+stale recorded resolutions from old merge-based syncs can silently revert fork changes.
+
+## Resolving conflicts with an agent
+
+A conflicted sync is the one part of this pipeline that always needed a person, and it is the part
+that blocks everything behind it. `mode=resolve` — and `pnpm sync:upstream --resolve` locally —
+hands the stopped rebase to an AI agent (opencode, pinned to the same version `bonk.yml` uses) and
+turns the conflict into something reviewable instead of something to schedule.
+
+The agent's instructions are a committed file, `.github/sync-resolver.md`, so they are reviewed and
+survive a sync like everything else here. They say what this document says: resolve inside the
+topic commit the rebase stopped on, never merge, never drop or reorder a commit, keep the fork's
+narrowed `on:` blocks when a workflow conflicts, never weaken a test or a guard to clear a
+conflict, and stop rather than guess.
+
+**Instructions are not a guarantee, so the result is verified mechanically.** After the agent
+exits, `scripts/sync-upstream.ts` checks, and refuses to publish anything that fails:
+
+1. The rebase is actually finished — no `rebase-merge`/`rebase-apply` state left behind.
+2. The worktree is clean — every resolution is committed, inside the commit it belongs to.
+3. `upstream/main` is an ancestor of the result and `upstream/main..HEAD` contains no merges.
+4. Every fork commit survived: the replayed subjects match the pre-rebase stack's, minus the
+   `fixup!` commits autosquash folded in. This is the check that catches a resolution which
+   silently threw a fork feature away — the failure a clean-looking rebase hides best.
+
+A rejected resolution pushes nothing and keeps no branch; the run fails and names the check that
+rejected it. A passing one is pushed as `sync/cloudflare-<fork SHA>-<upstream SHA>-resolved` — the
+suffix is deliberate, so a resolved candidate can never be confused with, or overwrite, a clean or
+hand-made one — and opened as a pull request whose body carries the conflicted files and a
+per-commit `git range-diff` against the pre-rebase stack. CI is dispatched on the branch.
+
+**A resolved candidate is a proposal, not a sync.** The agent never pushes `serspace`, and
+`mode=apply` stays a separate, human action. Green CI proves the result builds and passes tests; it
+does not prove the agent kept the fork's intent, which is exactly what review is for. Read the
+range-diff before promoting anything.
+
+What the agent is not allowed to do, and why:
+
+- **No dependency install, no application code.** The resolve job sets up Node only, and the
+  contract forbids installing anything. Resolution is a text problem; `ci.yml` on the candidate
+  branch is what establishes compatibility. This also keeps a model-credentialed agent from
+  executing freshly merged upstream code.
+- **No access outside the checkout, no questions, no doom loops.** The script sets opencode's
+  `permission` config (the same denials as `bonk.yml`) unless `OPENCODE_CONFIG_CONTENT` is already
+  set. Nobody can answer a prompt in CI, so denied is the only safe answer.
+- **No stale `rerere`.** The agent's own `git` calls inherit `rerere.enabled=false`, empty hooks
+  and no commit signing through `GIT_CONFIG_*`, the same settings the script uses for its own.
+
+Repository state the fork needs for this to work, neither of which lives in a committed file:
+
+- `SYNC_RESOLVER_ANTHROPIC_API_KEY` — a repository secret holding the agent's API key. Bonk's
+  credentials are Cloudflare's (its OIDC endpoint is a Cloudflare worker), so the fork supplies its
+  own. The secret is only reachable from a `workflow_dispatch` run that a maintainer started, with
+  no untrusted input in the job.
+- `SYNC_RESOLVER_MODEL` — an optional repository variable overriding the default model.
+
+Locally, `pnpm sync:upstream --resolve` runs the same path in the disposable worktree, so a local
+resolution and a CI one produce the same history. It implies `--prepare`; add `--pr` to publish.
+`SYNC_RESOLVER_COMMAND` replaces the whole agent invocation (this is also how
+`scripts/sync-upstream.test.ts` exercises the conflict path with no model involved). Note that
+running an agent over the checkout means running a program that can read and write it — the same
+caveat as any agent, and the reason the verification above does not take its word for anything.
 
 ## Upstream sync checklist
 
@@ -98,7 +162,7 @@ worktree under `.worktrees/` — the same `rebase -i --autosquash` the workflow
 runs, so a local check and a CI sync produce the same history. It preserves your
 current branch, staged/unstaged changes, and untracked files. Without `--pr` it
 never pushes, opens a pull request, changes the deployment submodule pin, or
-moves local `serspace`. Fetching updates remote-tracking refs and Git objects;
+moves local `serspace`; without `--resolve` it never starts an agent. Fetching updates remote-tracking refs and Git objects;
 this is not a fully read-only operation.
 
 `--help` lists every flag. `pnpm sync:upstream --pr` is the full local path from a
@@ -125,7 +189,9 @@ overwrite an existing candidate. Hooks are disabled for worktree creation, branc
 switching and the rebase, `rerere` is disabled, and commit signing is disabled for
 the replayed commits, which keep their original authors and take your configured
 Git identity as committer. No upstream application code is run during the
-rehearsal. Review before installing or testing upstream code.
+rehearsal, and none is run by `--resolve` either — the agent is forbidden from
+installing dependencies or running the app. Review before installing or testing
+upstream code.
 
 Stale `rerere` resolutions are a real hazard here: a resolution recorded during the
 fork's old merge-based syncs can silently revert fork changes when replayed, so the
@@ -185,8 +251,9 @@ without installing dependencies. In a deployment checkout, after its submodule
 pin includes this script, use `pnpm --dir cloudflare-os sync:upstream`.
 
 Exit codes: **0** = up to date or clean rebase; **1** = rebase conflicts (the
-stopped commit and conflicted file names printed); **2** = configuration/Git/usage
-error. A conflicted rehearsal aborts the rebase and removes the disposable
+stopped commit and conflicted file names printed), or a resolution rejected by the
+checks in [Resolving conflicts with an agent](#resolving-conflicts-with-an-agent);
+**2** = configuration/Git/usage error. A conflicted rehearsal aborts the rebase and removes the disposable
 worktree; resolve conflicts in your own checkout, inside the topic commit the
 rebase stops on, so the resolution becomes part of that patch. A killed process
 can leave a `sync-check-*` directory; inspect it before removing that worktree
