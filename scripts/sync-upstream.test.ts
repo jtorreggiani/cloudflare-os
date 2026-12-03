@@ -394,3 +394,19 @@ test("pr marks a resolved candidate as resolved, in the branch and the pull requ
   assert.ok(recorded().some((c) => c.includes(`pr create --base serspace --head ${branch}`)), recorded().join(" | "));
   assert.match(result.stdout, /Do not merge it/);
 });
+
+test("resolve refuses to start without the AI Gateway credentials", (t) => {
+  const { repo, git, diverge } = fixture(t);
+  diverge(true);
+  const env = { ...process.env };
+  // Explicit, so the result does not depend on what the developer happens to have exported.
+  for (const name of ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "CLOUDFLARE_API_TOKEN",
+    "SYNC_RESOLVER_COMMAND", "SYNC_RESOLVER_MODEL"]) delete env[name];
+  const result = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--resolve"],
+    { encoding: "utf8", env });
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /cloudflare-ai-gateway\/claude-opus-5 needs the AI Gateway credentials/);
+  assert.match(result.stderr, /missing: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_GATEWAY_ID, CLOUDFLARE_API_TOKEN/);
+  assert.equal(git("status", "--porcelain"), "");
+  assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);
+});

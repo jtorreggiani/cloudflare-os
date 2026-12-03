@@ -159,8 +159,13 @@ jobs:
       - name: Rebase, resolve and open a pull request
         id: resolve
         env:
-          # Fork-owned credentials. Bonk's OIDC path belongs to Cloudflare and is unavailable here.
-          ANTHROPIC_API_KEY: ${{ secrets.SYNC_RESOLVER_ANTHROPIC_API_KEY }}
+          # Inference goes through Cloudflare AI Gateway, as bonk.yml's agent does and as the app
+          # itself does (docs/ai-gateway-billing.md). These are the fork's own gateway: bonk's
+          # credentials belong to Cloudflare, and its OIDC endpoint is a Cloudflare worker.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_AI_GATEWAY_ACCOUNT_ID }}
+          CLOUDFLARE_GATEWAY_ID: ${{ secrets.CF_AI_GATEWAY_NAME }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_AI_GATEWAY_TOKEN }}
+          # Names a model the gateway serves; the script defaults to one if this is unset.
           SYNC_RESOLVER_MODEL: ${{ vars.SYNC_RESOLVER_MODEL }}
           # The script pushes only `sync/cloudflare-*` and opens the pull request with gh.
           GH_TOKEN: ${{ github.token }}

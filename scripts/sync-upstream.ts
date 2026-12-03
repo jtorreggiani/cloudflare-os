@@ -19,7 +19,12 @@ const DEFAULT_UPSTREAM = "refs/remotes/upstream/main";
 // committed contract below and the stopped worktree; everything it produces is then checked
 // mechanically here, because the agent's own report is not evidence. See docs/fork-automation.md.
 const RESOLVER_CONTRACT = ".github/sync-resolver.md";
-const DEFAULT_RESOLVER_MODEL = "anthropic/claude-opus-5";
+// Inference goes through Cloudflare AI Gateway, like every other model call in this repository
+// (docs/ai-gateway-billing.md) and like bonk.yml's agent, rather than straight at a provider.
+const GATEWAY_PROVIDER = "cloudflare-ai-gateway";
+const DEFAULT_RESOLVER_MODEL = `${GATEWAY_PROVIDER}/claude-opus-5`;
+// opencode reads the gateway's account, gateway name and token from these.
+const GATEWAY_ENV = ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID", "CLOUDFLARE_API_TOKEN"];
 const RESOLVER_TIMEOUT_MINUTES = 45;
 
 // A pull request must target the fork. `gh` with no default repository picks a remote on its
@@ -62,8 +67,18 @@ ${context.conflicts.split("\n").map((file) => `  - ${file}`).join("\n")}
 Finish this rebase in the worktree above. Push nothing.`;
   const model = process.env.SYNC_RESOLVER_MODEL || DEFAULT_RESOLVER_MODEL;
   // An override is how the regression tests drive this without a model, and how an operator
-  // swaps the agent. It replaces the whole invocation, so it also owns its own hardening.
+  // swaps the agent. It replaces the whole invocation, so it also owns its own credentials.
   const command = process.env.SYNC_RESOLVER_COMMAND;
+  if (!command && model.startsWith(`${GATEWAY_PROVIDER}/`)) {
+    // Fail here rather than let opencode fail mid-rebase with a provider error: a missing gateway
+    // credential is a repository-configuration problem, not a conflict anyone should debug.
+    const missing = GATEWAY_ENV.filter((name) => !process.env[name]);
+    if (missing.length > 0) {
+      throw new Error(`${model} needs the AI Gateway credentials in the environment; missing: ` +
+        `${missing.join(", ")}. See docs/fork-automation.md. To use another provider or agent, ` +
+        "set SYNC_RESOLVER_MODEL or SYNC_RESOLVER_COMMAND.");
+    }
+  }
   const env = {
     ...process.env,
     GIT_TERMINAL_PROMPT: "0",

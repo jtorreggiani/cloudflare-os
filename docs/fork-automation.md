@@ -75,7 +75,9 @@ stale recorded resolutions from old merge-based syncs can silently revert fork c
 A conflicted sync is the one part of this pipeline that always needed a person, and it is the part
 that blocks everything behind it. `mode=resolve` — and `pnpm sync:upstream --resolve` locally —
 hands the stopped rebase to an AI agent (opencode, pinned to the same version `bonk.yml` uses) and
-turns the conflict into something reviewable instead of something to schedule.
+turns the conflict into something reviewable instead of something to schedule. Inference goes
+through Cloudflare AI Gateway, like bonk's agent and like the application's own model calls
+([ai-gateway-billing.md](./ai-gateway-billing.md)) — no provider is called directly.
 
 The agent's instructions are a committed file, `.github/sync-resolver.md`, so they are reviewed and
 survive a sync like everything else here. They say what this document says: resolve inside the
@@ -116,13 +118,24 @@ What the agent is not allowed to do, and why:
 - **No stale `rerere`.** The agent's own `git` calls inherit `rerere.enabled=false`, empty hooks
   and no commit signing through `GIT_CONFIG_*`, the same settings the script uses for its own.
 
-Repository state the fork needs for this to work, neither of which lives in a committed file:
+Repository state the fork needs for this to work, none of which lives in a committed file. The
+three secrets are the fork's **own** AI Gateway: the identically named ones in `bonk.yml` are
+Cloudflare's, upstream-only, and unavailable here (bonk also authenticates through a Cloudflare
+worker over OIDC, which the fork cannot use at all). Create a gateway in the fork's Cloudflare
+account and add:
 
-- `SYNC_RESOLVER_ANTHROPIC_API_KEY` — a repository secret holding the agent's API key. Bonk's
-  credentials are Cloudflare's (its OIDC endpoint is a Cloudflare worker), so the fork supplies its
-  own. The secret is only reachable from a `workflow_dispatch` run that a maintainer started, with
-  no untrusted input in the job.
-- `SYNC_RESOLVER_MODEL` — an optional repository variable overriding the default model.
+- `CF_AI_GATEWAY_ACCOUNT_ID` — the Cloudflare account id, passed to opencode as
+  `CLOUDFLARE_ACCOUNT_ID`.
+- `CF_AI_GATEWAY_NAME` — the gateway's name, passed as `CLOUDFLARE_GATEWAY_ID`.
+- `CF_AI_GATEWAY_TOKEN` — a token for that gateway, passed as `CLOUDFLARE_API_TOKEN`.
+- `SYNC_RESOLVER_MODEL` — an optional repository **variable** naming a model the gateway serves,
+  overriding the default `cloudflare-ai-gateway/claude-opus-5`.
+
+The secrets are reachable only from a `workflow_dispatch` run a maintainer started, with no
+untrusted input in the job. The script checks for all three before it rebases anything, so a
+missing one fails with a configuration error rather than an opencode provider error mid-rebase.
+Routing through the gateway also means the usage shows up in the fork's gateway logs and billing
+alongside everything else, instead of on a separate provider account.
 
 Locally, `pnpm sync:upstream --resolve` runs the same path in the disposable worktree, so a local
 resolution and a CI one produce the same history. It implies `--prepare`; add `--pr` to publish.
