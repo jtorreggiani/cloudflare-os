@@ -129,7 +129,10 @@ account and add:
 - `CF_AI_GATEWAY_NAME` — the gateway's name, passed as `CLOUDFLARE_GATEWAY_ID`.
 - `CF_AI_GATEWAY_TOKEN` — a token for that gateway, passed as `CLOUDFLARE_API_TOKEN`.
 - `SYNC_RESOLVER_MODEL` — an optional repository **variable** naming a model the gateway serves,
-  overriding the default `cloudflare-ai-gateway/claude-opus-5`.
+  overriding the default `cloudflare-ai-gateway/anthropic/claude-opus-5`. Gateway model ids carry
+  the upstream provider as well as the model (`.../anthropic/...`); `opencode models
+  cloudflare-ai-gateway` lists the ones available, and an id missing that segment is rejected with
+  "Model unavailable".
 
 The secrets are reachable only from a `workflow_dispatch` run a maintainer started, with no
 untrusted input in the job. The script checks for all three before it rebases anything, so a

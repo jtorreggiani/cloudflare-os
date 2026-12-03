@@ -155,8 +155,11 @@ jobs:
 
       - name: Install opencode
         env:
-          # Pinned, as in bonk.yml: an agent runner is not something to float on a tag.
-          OPENCODE_VERSION: "1.19.6"
+          # Pinned, as in bonk.yml -- but to 2.x, not bonk's 1.19.6. The resolver's permission
+          # rules and CLI flags are v2 shapes (`permissions` rules, --standalone/--auto/--archived),
+          # and v2 ignores the OPENCODE_CONFIG_CONTENT that bonk's 1.x config relies on, so the two
+          # pins are not interchangeable. Bump this and the local version together.
+          OPENCODE_VERSION: "2.3.2"
         run: |
           curl -fsSL https://opencode.ai/install | VERSION="$OPENCODE_VERSION" bash
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -22,7 +22,9 @@ const RESOLVER_CONTRACT = ".github/sync-resolver.md";
 // Inference goes through Cloudflare AI Gateway, like every other model call in this repository
 // (docs/ai-gateway-billing.md) and like bonk.yml's agent, rather than straight at a provider.
 const GATEWAY_PROVIDER = "cloudflare-ai-gateway";
-const DEFAULT_RESOLVER_MODEL = `${GATEWAY_PROVIDER}/claude-opus-5`;
+// The gateway namespaces models by upstream provider, so the id carries both: an `anthropic/`
+// less id is rejected with "Model unavailable". `opencode models cloudflare-ai-gateway` lists them.
+const DEFAULT_RESOLVER_MODEL = `${GATEWAY_PROVIDER}/anthropic/claude-opus-5`;
 // opencode reads the gateway's account, gateway name and token from these. Named reads, not
 // `process.env[name]`: scripts/env-passthrough.test.ts inventories the workspace's env surface by
 // name, and a dynamic lookup would hide these from it.
@@ -32,6 +34,16 @@ const gatewayCredentials = () => [
   ["CLOUDFLARE_API_TOKEN", process.env.CLOUDFLARE_API_TOKEN],
 ] as const;
 const RESOLVER_TIMEOUT_MINUTES = 45;
+// `opencode run --auto` approves whatever is not explicitly denied, which is the only workable
+// stance when nobody can answer a prompt -- so these denials are the entire policy. They are the
+// resolver contract's hard rules, enforced rather than merely asserted, plus a cordon against an
+// agent holding gateway credentials installing anything, reaching the network, or running freshly
+// merged upstream code. Resolution is a text problem; ci.yml on the candidate proves the rest.
+const RESOLVER_DENIED_COMMANDS = [
+  "git push", "git merge", "git rebase --skip", "git reset --hard",
+  "pnpm", "npm", "npx", "yarn", "bun", "node",
+  "gh", "curl", "wget", "ssh",
+];
 
 // A pull request must target the fork. `gh` with no default repository picks a remote on its
 // own, and this repository has an `upstream` remote, so every gh call passes --repo explicitly.
@@ -54,8 +66,30 @@ const subjects = (log: string) => log.split("\n").filter(Boolean);
 // Runs the resolver agent inside the stopped worktree. Nothing here decides whether the result is
 // acceptable: main() verifies the stack the agent produced. The agent can read and write the
 // checkout, so a resolved candidate is reviewed before it is trusted, never promoted on its word.
+// opencode v2 reads its configuration from files, not from OPENCODE_CONFIG_CONTENT (verified with
+// `opencode debug config`, which does not list env-supplied content as a source). So the rules go
+// into a scratch config home that the agent is pointed at, which has the second benefit of
+// insulating a sync from whatever a developer keeps in ~/.config/opencode -- a different default
+// model, an `edit: ask` rule that would stall the run, a plugin.
+function resolverConfig(root: string) {
+  return {
+    permissions: [
+      { action: "question", resource: "*", effect: "deny" },
+      // The checkout is the only directory the agent has any business in.
+      { action: "external_directory", resource: "*", effect: "deny" },
+      { action: "external_directory", resource: `${root}/*`, effect: "allow" },
+      { action: "webfetch", resource: "*", effect: "deny" },
+      { action: "websearch", resource: "*", effect: "deny" },
+      // Later, more specific rules win, so these sit after the broad ones.
+      ...RESOLVER_DENIED_COMMANDS
+        .flatMap((command) => [command, `${command} *`])
+        .map((resource) => ({ action: "shell", resource, effect: "deny" })),
+    ],
+  };
+}
+
 function runResolver(context: {
-  root: string; tree: string; hooks: string;
+  root: string; tree: string; hooks: string; scratch: string;
   base: string; upstream: string; stopped: string; conflicts: string;
 }) {
   const contract = join(context.root, RESOLVER_CONTRACT);
@@ -71,6 +105,10 @@ function runResolver(context: {
 ${context.conflicts.split("\n").map((file) => `  - ${file}`).join("\n")}
 
 Finish this rebase in the worktree above. Push nothing.`;
+  const configHome = join(context.scratch, "opencode-home");
+  const configDir = join(configHome, ".config", "opencode");
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, "opencode.json"), JSON.stringify(resolverConfig(context.root)));
   const model = process.env.SYNC_RESOLVER_MODEL || DEFAULT_RESOLVER_MODEL;
   // An override is how the regression tests drive this without a model, and how an operator
   // swaps the agent. It replaces the whole invocation, so it also owns its own credentials.
@@ -99,15 +137,9 @@ Finish this rebase in the worktree above. Push nothing.`;
     GIT_CONFIG_VALUE_1: context.hooks,
     GIT_CONFIG_KEY_2: "commit.gpgsign",
     GIT_CONFIG_VALUE_2: "false",
-    // Nobody can answer a prompt in CI, so denied is the only safe answer, and the checkout is
-    // the only directory the agent has any business in.
-    OPENCODE_CONFIG_CONTENT: process.env.OPENCODE_CONFIG_CONTENT ?? JSON.stringify({
-      permission: {
-        external_directory: { "*": "deny", [`${context.root}/**`]: "allow" },
-        question: "deny",
-        doom_loop: "deny",
-      },
-    }),
+    // Both, because opencode resolves its config dir from one or the other depending on platform.
+    HOME: configHome,
+    XDG_CONFIG_HOME: join(configHome, ".config"),
     SYNC_RESOLVER_PROMPT: prompt,
   };
   const options = {
@@ -117,9 +149,13 @@ Finish this rebase in the worktree above. Push nothing.`;
     timeout: RESOLVER_TIMEOUT_MINUTES * 60_000,
   };
   console.log(`Resolver: ${command ?? `opencode run --model ${model}`}`);
+  // --standalone: a private server, not the shared background service a developer may be running.
+  // --auto: approve anything the config above does not deny, since nothing can answer a prompt.
+  // --archived: keep a scripted run out of the session list, as opencode's own help suggests.
   const result = command
     ? spawnSync(command, { ...options, shell: true })
-    : spawnSync("opencode", ["run", "--model", model, prompt], options);
+    : spawnSync("opencode",
+      ["run", "--standalone", "--auto", "--archived", "--model", model, prompt], options);
   if (result.error) {
     throw new Error(`The resolver could not be run (${command ?? "opencode"}): ${result.error.message}`);
   }
@@ -264,7 +300,7 @@ function main() {
       }
       console.log(`Rebase conflicts; handing the stopped rebase to the resolver.\n` +
         `Stopped at: ${stopped || "unknown"}\n${conflicts}`);
-      const model = runResolver({ root, tree, hooks, base, upstream, stopped, conflicts });
+      const model = runResolver({ root, tree, hooks, scratch, base, upstream, stopped, conflicts });
       // What the agent says it did is not evidence. The rebase state is: it has to be finished,
       // with every resolution committed into the topic commit the rebase stopped on.
       const unfinished = ["rebase-merge", "rebase-apply"].some((dir) =>

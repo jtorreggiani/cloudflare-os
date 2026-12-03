@@ -405,7 +405,7 @@ test("resolve refuses to start without the AI Gateway credentials", (t) => {
   const result = spawnSync(process.execPath, [script, "--repo", repo, "--no-fetch", "--resolve"],
     { encoding: "utf8", env });
   assert.equal(result.status, 2, result.stderr);
-  assert.match(result.stderr, /cloudflare-ai-gateway\/claude-opus-5 needs the AI Gateway credentials/);
+  assert.match(result.stderr, /cloudflare-ai-gateway\/anthropic\/claude-opus-5 needs the AI Gateway credentials/);
   assert.match(result.stderr, /missing: CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_GATEWAY_ID, CLOUDFLARE_API_TOKEN/);
   assert.equal(git("status", "--porcelain"), "");
   assert.deepEqual(readdirSync(join(repo, ".worktrees")), []);

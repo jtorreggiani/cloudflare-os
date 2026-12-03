@@ -128,7 +128,7 @@ const EXPECTED: Record<string, ExpectedArea> = {
   // `property-runs.ts` reads FAST_CHECK_SEED inside the `test` task of whichever package runs a
   // property suite. Every generated test task declares it, which vitest-task.test.ts pins too.
   // `sync-upstream.ts` is a fork-automation entry point run by hand and by sync-upstream.yml: its
-  // CLOUDFLARE_* / OPENCODE_CONFIG_CONTENT / SYNC_RESOLVER_* reads configure the conflict resolver
+  // CLOUDFLARE_* and SYNC_RESOLVER_* reads configure the conflict resolver
   // (docs/fork-automation.md) and never reach a build.
   scripts: {
     forwarded: [
@@ -141,7 +141,7 @@ const EXPECTED: Record<string, ExpectedArea> = {
       "CF_AI_GATEWAY_API_TOKEN", "CF_AI_GATEWAY_PROVIDERS", "CF_AI_GATEWAY_USE_BINDING",
       "CI_COMMIT_SHA", "CI_PIPELINE_IID", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN",
       "CLOUDFLARE_GATEWAY_ID",
-      "CLOUDFLARE_OS_DEPLOYMENT", "GITHUB_REPOSITORY", "GITHUB_TOKEN", "OPENCODE_CONFIG_CONTENT",
+      "CLOUDFLARE_OS_DEPLOYMENT", "GITHUB_REPOSITORY", "GITHUB_TOKEN",
       "PREVIEW_ADMIN_CONFIG_SEED", "PREVIEW_ADMINS",
       "PREVIEW_FLAGSHIP_APP_ID",
       "PREVIEW_GITHUB_CLIENT_ID", "PREVIEW_GITHUB_CLIENT_SECRET", "PREVIEW_NAME", "PREVIEW_PR_NUMBER",
