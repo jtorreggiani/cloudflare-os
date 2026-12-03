@@ -112,9 +112,18 @@ What the agent is not allowed to do, and why:
   contract forbids installing anything. Resolution is a text problem; `ci.yml` on the candidate
   branch is what establishes compatibility. This also keeps a model-credentialed agent from
   executing freshly merged upstream code.
-- **No access outside the checkout, no questions, no doom loops.** The script sets opencode's
-  `permission` config (the same denials as `bonk.yml`) unless `OPENCODE_CONFIG_CONTENT` is already
-  set. Nobody can answer a prompt in CI, so denied is the only safe answer.
+- **No pushing, merging, network or package managers — enforced, not merely asked for.** opencode
+  runs with `--auto` (approve whatever is not explicitly denied, the only workable stance when
+  nothing can answer a prompt) over a generated deny list: `git push`, `git merge`,
+  `git rebase --skip`, `git reset --hard`, `gh`, `curl`, `wget`, `ssh`, `node` and every package
+  manager, plus `webfetch`, `websearch`, `question`, and every directory outside the checkout. The
+  contract's hard rules are mechanical, not advisory.
+- **No inherited local configuration.** Those rules go into a scratch config home the agent is
+  pointed at through `HOME`/`XDG_CONFIG_HOME`, and the run is `--standalone`. opencode v2 reads
+  config from files, not from `OPENCODE_CONFIG_CONTENT` — `opencode debug config` lists the sources
+  it actually honours — and without the scratch home a developer's own `~/.config/opencode` would
+  decide how a sync behaves: locally that meant a different default model and an `edit: ask` rule
+  that auto-rejected every write the agent attempted.
 - **No stale `rerere`.** The agent's own `git` calls inherit `rerere.enabled=false`, empty hooks
   and no commit signing through `GIT_CONFIG_*`, the same settings the script uses for its own.
 
@@ -148,7 +157,11 @@ in the environment that will run it, and dispatching it on `serspace` is the ord
 Locally, `pnpm sync:upstream --resolve` runs the same path in the disposable worktree, so a local
 resolution and a CI one produce the same history. It implies `--prepare`; add `--pr` to publish.
 `SYNC_RESOLVER_COMMAND` replaces the whole agent invocation (this is also how
-`scripts/sync-upstream.test.ts` exercises the conflict path with no model involved). Note that
+`scripts/sync-upstream.test.ts` exercises the conflict path with no model involved), and
+`SYNC_RESOLVER_MODEL` takes opencode's `provider/model#variant` form, so a reasoning variant is
+`...claude-opus-5#xhigh` with no code change. Keep the version pinned in `sync-upstream.yml` and
+the one you test locally in step: v1 and v2 disagree on both the permission shape and the CLI
+flags, so a config tested against one is untested against the other. Note that
 running an agent over the checkout means running a program that can read and write it — the same
 caveat as any agent, and the reason the verification above does not take its word for anything.
 
