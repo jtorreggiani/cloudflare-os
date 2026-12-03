@@ -71,6 +71,61 @@ const subjects = (log: string) => log.split("\n").filter(Boolean);
 // into a scratch config home that the agent is pointed at, which has the second benefit of
 // insulating a sync from whatever a developer keeps in ~/.config/opencode -- a different default
 // model, an `edit: ask` rule that would stall the run, a plugin.
+type Git = (cwd: string, args: string[], allowed?: number[]) => { output: string; status: number | null };
+
+/**
+ * Fast-forwards serspace to an approved candidate. This is the only code in the repository that
+ * moves serspace, so it re-establishes the invariant from the refs themselves rather than trusting
+ * whatever produced the branch: the candidate must sit directly on upstream/main, carry no merge
+ * commits, and carry exactly the fork commits serspace has today. A candidate that fails any of
+ * that is a bug somewhere upstream of here, and promoting it would bake the bug into the stack.
+ *
+ * The push is leased on serspace's current commit, so a concurrent push aborts the promotion
+ * instead of discarding it.
+ */
+function promote(branch: string, context: { git: Git; root: string; slug: string; fetch: boolean }) {
+  const { git, root, slug } = context;
+  // Never able to address serspace, main, or anything a sync did not produce.
+  if (!/^sync\/cloudflare-[\w.-]+$/.test(branch)) {
+    throw new Error(`Refusing to promote a branch that is not a sync candidate: ${branch}`);
+  }
+  if (context.fetch) {
+    git(root, ["fetch", "--no-tags", "origin",
+      `+refs/heads/${branch}:refs/remotes/origin/${branch}`,
+      "+refs/heads/serspace:refs/remotes/origin/serspace"]);
+    git(root, ["fetch", "--no-tags", "upstream", "+refs/heads/main:refs/remotes/upstream/main"]);
+  }
+  const candidate = git(root, ["rev-parse", "--verify", `refs/remotes/origin/${branch}^{commit}`]).output;
+  const current = git(root, ["rev-parse", "--verify", "refs/remotes/origin/serspace^{commit}"]).output;
+  const upstream = git(root, ["rev-parse", "--verify", "refs/remotes/upstream/main^{commit}"]).output;
+  console.log(`Promoting ${branch}\nCandidate: ${candidate}\nserspace: ${current}\nUpstream: ${upstream}`);
+  if (candidate === current) {
+    console.log("serspace is already this commit; nothing to promote.");
+    return;
+  }
+  if (git(root, ["merge-base", "--is-ancestor", upstream, candidate], [0, 1]).status !== 0) {
+    throw new Error("Refusing to promote: upstream/main is not an ancestor of the candidate. " +
+      "Re-run the sync; the candidate is stale or was not produced by a rebase onto upstream.");
+  }
+  const merges = git(root, ["rev-list", "--merges", `${upstream}..${candidate}`]).output;
+  if (merges) throw new Error(`Refusing to promote a candidate with merge commits:\n${merges}`);
+  // The fork commits serspace has now, and the ones the candidate carries, must be the same set:
+  // a promotion is a replay of the stack onto upstream, never an edit of what the stack contains.
+  const forkBase = git(root, ["merge-base", current, upstream]).output;
+  const expected = subjects(git(root, ["log", "--format=%s", `${forkBase}..${current}`]).output)
+    .filter((subject) => !/^(fixup|squash|amend)! /.test(subject));
+  const actual = subjects(git(root, ["log", "--format=%s", `${upstream}..${candidate}`]).output);
+  if (expected.join("\n") !== actual.join("\n")) {
+    throw new Error("Refusing to promote: the candidate does not carry serspace's stack.\n" +
+      `serspace has:\n${expected.map((subject) => `- ${subject}`).join("\n")}\n` +
+      `the candidate has:\n${actual.map((subject) => `- ${subject}`).join("\n") || "- (nothing)"}`);
+  }
+  git(root, ["push", `--force-with-lease=serspace:${current}`, "origin", `${candidate}:refs/heads/serspace`]);
+  console.log(`serspace is now ${candidate} (was ${current}).\n` +
+    `Stack on upstream:\n${git(root, ["log", "--format=- %h %s", `${upstream}..${candidate}`]).output}`);
+  console.log(`Everyone with a checkout of ${slug}: \`git fetch && git reset --hard origin/serspace\`.`);
+}
+
 function resolverConfig(root: string) {
   return {
     permissions: [
@@ -172,6 +227,7 @@ function main() {
     prepare: { type: "boolean", default: false },
     pr: { type: "boolean", default: false },
     resolve: { type: "boolean", default: false },
+    promote: { type: "string" },
     base: { type: "string" },
     upstream: { type: "string" },
     "no-fetch": { type: "boolean", default: false },
@@ -185,6 +241,9 @@ function main() {
       "                   worktree, then verify the stack it produced. Never pushes serspace.\n" +
       "  --pr             implies --prepare; on success push the candidate branch and open a\n" +
       "                   pull request for review and CI. Never pushes serspace. Needs gh.\n" +
+      "  --promote BRANCH verify an approved sync/cloudflare-* candidate and fast-forward\n" +
+      "                   serspace to it by force-push with a lease. The only mode that moves\n" +
+      "                   serspace; does no rebase of its own.\n" +
       "  --base REF       rehearse from REF instead of " + DEFAULT_BASE + "\n" +
       "  --upstream REF   rehearse onto REF instead of " + DEFAULT_UPSTREAM + "\n" +
       "  --no-fetch       use existing remote-tracking refs (possibly stale)\n" +
@@ -218,19 +277,24 @@ function main() {
   const upstreamRef = values.upstream ?? DEFAULT_UPSTREAM;
   const rehearsal = baseRef !== DEFAULT_BASE || upstreamRef !== DEFAULT_UPSTREAM;
 
-  // Validate everything --pr needs before spending time on a rebase.
+  // Validate everything --pr and --promote need before spending time on a rebase.
   let slug = "";
-  if (values.pr) {
+  if (values.pr || values.promote !== undefined) {
     if (rehearsal) {
-      throw new Error("--pr publishes a real sync candidate and cannot be combined with " +
+      throw new Error("--pr and --promote act on the real fork and cannot be combined with " +
         "--base/--upstream overrides, which rehearse arbitrary commits.");
     }
     const gh = spawnSync("gh", ["auth", "status"], { encoding: "utf8" });
     if (gh.error || gh.status !== 0) {
-      throw new Error("--pr needs an authenticated GitHub CLI. Install gh and run `gh auth login`.\n" +
+      throw new Error("--pr and --promote need an authenticated GitHub CLI. Install gh and run `gh auth login`.\n" +
         `${gh.error ? gh.error.message : gh.stderr + gh.stdout}`.trim());
     }
     slug = originSlug(git(root, ["remote", "get-url", "origin"]).output);
+  }
+
+  if (values.promote !== undefined) {
+    promote(values.promote, { git, root, slug, fetch: !values["no-fetch"] });
+    return;
   }
 
   console.log(`Target: ${baseRef} rebased onto ${upstreamRef}` +
@@ -395,9 +459,9 @@ function main() {
       "--title", title,
       "--body", prBody({ base, upstream, branch, stack, stackBefore, stackAfter, resolution })]);
     console.log(`Opened: ${url}`);
-    console.log("This pull request is for review and CI. Do not merge it: merging would add a merge\n" +
-      "commit to serspace. Promote a green candidate with Actions -> Sync upstream -> mode=apply,\n" +
-      `or \`git push --force-with-lease=serspace:${base} origin ${branch}:serspace\`, then close it.`);
+    console.log("This pull request is for review and CI. Approve it to promote it; do not merge it,\n" +
+      "since merging cannot leave serspace equal to this candidate. By hand:\n" +
+      `  git push --force-with-lease=serspace:${base} origin ${branch}:serspace`);
   } finally {
     if (added) git(root, ["worktree", "remove", "--force", tree]);
     rmSync(scratch, { recursive: true, force: true });
@@ -434,13 +498,19 @@ ${folded}${resolved}
 The rebase has no merge commits and keeps every fork commit, which is not the same as build or
 test compatibility — that is what this pull request's CI is for.
 
-## Do not merge this
+## Approve this; do not merge it
 
-Merging would add a merge commit to \`serspace\` and break the patch stack. This pull request
-exists so the candidate gets review and CI. When it is green, promote it by force-push —
-Actions → **Sync upstream** → \`mode=apply\`, or
-\`git push --force-with-lease=serspace:${sync.base} origin ${sync.branch}:serspace\` — then close
-this and tell everyone to \`git fetch && git reset --hard origin/serspace\`.
+**Approving this pull request promotes it**: the sync workflow force-pushes \`serspace\` to this
+candidate (leased on \`${sync.base}\`, so a concurrent push aborts instead of being discarded),
+dispatches CI on \`serspace\`, then comments here and closes this. Everyone then runs
+\`git fetch && git reset --hard origin/serspace\`.
+
+**Merging would break the patch stack.** \`serspace\` is upstream/main plus one commit per fork
+feature, and its current commits are not ancestors of this candidate: a merge commit interleaves
+fork and upstream work, rebase-merging replays the stack on top of itself, and squashing collapses
+the whole upstream delta into one commit. By hand, promotion is
+\`git push --force-with-lease=serspace:${sync.base} origin ${sync.branch}:serspace\` or
+\`pnpm sync:upstream --promote ${sync.branch}\`.
 
 See \`docs/fork-automation.md\`.`;
 }
