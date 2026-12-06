@@ -2,11 +2,15 @@ import { useNavigate } from '@tanstack/react-router'
 import { DropdownMenu } from '@cloudflare/kumo'
 import { useAuthenticatedApi } from '../AuthContext'
 import { useAvatar } from '../useAvatar'
+import { useUiFeatureFlag } from '../FeatureFlagsContext'
+import { switchToNextUi } from '../features/ui-variant/switchToNextUi'
 import { MENU_CONTENT, MENU_ITEM, MENU_ITEM_DANGER, MENU_POSITIONER_STYLE } from './menuStyles'
 
 export default function UserMenu() {
   const { authenticatedApi, logout, currentUser, isAdmin } = useAuthenticatedApi()
   const navigate = useNavigate()
+  // Users the `workshop-frontend-experimental` flag is on for stay in this UI until they choose the new one here.
+  const nextUi = useUiFeatureFlag('workshop-frontend-experimental')
 
   const avatarUrl = useAvatar(authenticatedApi, currentUser?.id)
 
@@ -19,7 +23,7 @@ export default function UserMenu() {
       <DropdownMenu.Trigger
         render={
           <button
-            className="w-7 h-7 cursor-pointer rounded-full flex items-center justify-center bg-kumo-tint hover:bg-kumo-fill transition-colors overflow-hidden"
+            className="flex h-11 w-11 cursor-pointer items-center justify-center overflow-hidden rounded-full bg-kumo-tint transition-colors hover:bg-kumo-fill md:h-7 md:w-7"
             title="Open profile menu"
             aria-label="Open profile menu"
           >
@@ -50,6 +54,11 @@ export default function UserMenu() {
             className={MENU_ITEM}
           >
             Admin
+          </DropdownMenu.Item>
+        )}
+        {nextUi.enabled && (
+          <DropdownMenu.Item onClick={() => switchToNextUi()} className={MENU_ITEM}>
+            Try the new design
           </DropdownMenu.Item>
         )}
         <DropdownMenu.Separator />

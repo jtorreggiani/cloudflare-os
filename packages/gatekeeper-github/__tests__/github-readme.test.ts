@@ -14,7 +14,7 @@ describe("GitHubApi.readReadme", () => {
     const { api, fetch } = apiReturning(new Response("# Private README\n"));
     expect(await api.readReadme("serspace-org", "serspace-mcp")).toBe("# Private README\n");
     const [url, options] = fetch.mock.calls[0]!;
-    expect(url).toBe("https://api.github.com/repos/serspace-org/serspace-mcp/readme");
+    expect(String(url)).toBe("https://api.github.com/repos/serspace-org/serspace-mcp/readme");
     expect(options?.method).toBe("GET");
     expect(options?.redirect).toBe("manual");
     const headers = new Headers(options?.headers);
@@ -22,10 +22,19 @@ describe("GitHubApi.readReadme", () => {
     expect(headers.get("Accept")).toBe("application/vnd.github.raw+json");
   });
 
+  it("addresses the pinned repository by id", async () => {
+    const { fetch } = apiReturning(new Response("# README"));
+    const api = new GitHubApi(async () => "test-token", {
+      repo: { owner: "owner", repo: "repo", id: 42 },
+    });
+    expect(await api.readReadme("owner", "repo")).toBe("# README");
+    expect(String(fetch.mock.calls[0]?.[0])).toBe("https://api.github.com/repositories/42/readme");
+  });
+
   it("encodes repository path segments", async () => {
     const { api, fetch } = apiReturning(new Response("README"));
     await api.readReadme("owner/other", "repo?ref=other");
-    expect(fetch.mock.calls[0]?.[0]).toBe(
+    expect(String(fetch.mock.calls[0]?.[0])).toBe(
       "https://api.github.com/repos/owner%2Fother/repo%3Fref%3Dother/readme");
   });
 

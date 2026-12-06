@@ -2,8 +2,6 @@
 
 Cloudflare OS is an "operating system" for AI productivity originally developed for use inside Cloudflare. A large portion of Cloudflare's workforce -- from engineering to sales and everything in between -- uses Cloudflare OS every day to help them do their jobs.
 
-![A Q3 planning workspace in Cloudflare OS, with an AI-generated slide deck](docs/images/q3-planning-workspace.png)
-
 This is not a traditional computer operating system. We use the term "operating system" in two senses:
 
 * An operating system for *the company* to be productive with AI, in a way that is safe, so that the security team can sleep at night.
@@ -16,6 +14,24 @@ Cloudflare OS provides three things in particular:
 3. A security framework, called Gatekeepers, that applies guardrails to both agents and apps such that non-technical users can safely "go nuts" and nothing bad will happen.
 
 We are making Cloudflare OS open source so that others can copy it and customize it for their own company. The idea is not that your company uses Cloudflare OS, but rather that you make it "*Your Company* OS".
+
+## About this fork: the `serspace` branch
+
+This repository is Serspace Labs' fork of [cloudflare/cloudflare-os](https://github.com/cloudflare/cloudflare-os). The `main` branch tracks upstream, while the **`serspace` branch is the one used to build and run Serspace OS**, Serspace Labs' internal instance.
+
+`serspace` is a *patch stack*: upstream `main`, plus one squashed commit per maintained addition. Our aim is to keep taking Cloudflare's upstream work continuously and make our customizations keep working on top of it, rather than letting the fork drift into a separate product. So the branch is rebased onto upstream `main` rather than merged into, and fork pull requests are squashed rather than merged, which keeps "Cloudflare's changes" and "our changes" separable at every sync. A change to Cloudflare OS itself belongs upstream and reaches us through the next sync; only the additions below are maintained here.
+
+### What this branch adds on top of Cloudflare OS
+
+* **An extended GitHub Gatekeeper** — reads and writes GitHub Projects, milestones and assignees, with issue/PR planning cursors for paging large boards. Project field edits go through the normal Gatekeeper queue with recorded revert information, so they stay subject to human approval.
+* **Per-user model entitlements** — model access is stored per user and enforced in the backend, with a Users tab in the admin page, and a per-user detail view, for assigning policies and reviewing usage. With `DENY_NEW_ACCOUNT_MODELS=on`, a new non-admin account starts with no model access until an admin grants it; the default leaves the gate off so existing deployments are unaffected.
+* **Connector-scoped connection principals** — a connector can ask for a stable, random per-user/per-vendor identifier (`callback.getConnectionPrincipal()`) that is unrelated to the user's email or Workshop ID. It is an identity hint only: it carries no bearer authority and does not replace the browser handoff. See [`docs/connect-handoff.md`](docs/connect-handoff.md).
+* **Upstream sync tooling** — `pnpm sync:upstream` rehearses the rebase locally (and can open the resulting PR), and the fork-only **Sync upstream** workflow performs the same rebase in CI in check-then-apply mode.
+* **Fork-aware CI** — upstream's Cloudflare-only workflows are held back in two layers, narrowed triggers and repository-guarded jobs, so they neither run here nor conflict on every sync. `scripts/fork-workflows.test.ts` enforces both layers.
+
+[`docs/fork-automation.md`](docs/fork-automation.md) documents the sync workflow, the per-workflow fork policy and the patch-stack invariant; [`CONTRIBUTING.md`](CONTRIBUTING.md) covers where a given change belongs.
+
+Everything below describes Cloudflare OS itself and applies to this branch as well.
 
 ## Quick Start
 
@@ -157,8 +173,8 @@ In the age of AI, this change is critically important. On one hand, AI empowers 
 
 ### Sandboxed and secure by default
 
-Each Gadget runs in a secure sandbox that prevents it from talking to the internet at all without your explicit consent. In particular:
-* The server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) which has had its access to the internet disabled. It can only communicate with specific external resources that you have explicitly designated, via [Workers Bindings](https://blog.cloudflare.com/workers-environment-live-object-bindings/).
+Each Gadget runs in a secure sandbox that prevents it from sending your data to the internet without your explicit consent. In particular:
+* The server runs in a [Dynamic Worker](https://blog.cloudflare.com/dynamic-workers/) which has had its internet access carefully limited. By default, it can read public web sites, but not write to them, nor access any private data. To go beyond that, you must explicitly grant access to specific resources, via [Workers Bindings](https://blog.cloudflare.com/workers-environment-live-object-bindings/).
 * The client code runs in a sandboxed iframe. This iframe can communicate with its server only via a Cap'n Web RPC session provided over `postMessage()` to the parent frame. The iframe is otherwise blocked from accessing the internet (to the maximum extent allowed by browsers, via `Content-Security-Policy` and iframe sandbox settings).
 
 ### Capability-based access control
@@ -215,6 +231,9 @@ Each gatekeeper package contains instructions for how to set it up:
 * [Home Assistant](packages/gatekeeper-homeassistant/README.md)
 * [Slack API](packages/gatekeeper-slack/README.md)
 * [Spotify](packages/gatekeeper-spotify/README.md)
+* [Microsoft 365](packages/gatekeeper-microsoft/README.md)
+* [PagerDuty API](packages/gatekeeper-pagerduty/README.md)
+* [X API](packages/gatekeeper-x/README.md)
 * [ZoomInfo API](packages/gatekeeper-zoominfo/README.md)
 
 ## Developing
@@ -243,6 +262,6 @@ This policy may change in the future as the project matures. Until then, thank y
 Cloudflare OS has far too many open source dependencies to list here. But, we'd like to highlight a few that do particularly heavy lifting:
 
 * [Pi](https://pi.dev/) (specifically, `pi-agent-core`), which made it easy to support every LLM provider with one API.
-* [Monaco](https://microsoft.github.io/monaco-editor/) which makes it too easy to embed a beautiful text editor -- for those of us who still look at the code.
-* [Yjs](https://yjs.dev/), which we use extensively to sync code changes between clients and agents and replay histories.
+* [CodeMirror](https://codemirror.net/) provides our code editor UI and operational transform implementation for synchronizing real-time edits.
+* [isomorphic-git](https://isomorphic-git.org/) lets the Context Library sync documents from external git servers.
 * [Vite](https://vite.dev/), which makes the development loop so pleasant.
