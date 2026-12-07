@@ -11,6 +11,18 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("home background preferences", () => {
+  it("defaults to the plain theme background without a panel", () => {
+    expect(DEFAULT_HOME_BACKGROUND).toEqual({ mode: "plain" });
+    expect(showsHomeContentPanel(DEFAULT_HOME_BACKGROUND)).toBe(false);
+    expect(parseHomeBackground({ mode: "plain" })).toEqual({ mode: "plain" });
+    expect(parseHomeBackground({ mode: "plain", showPanel: true })).toEqual({ mode: "plain", showPanel: true });
+  });
+
+  it("keeps the hex grid for accounts that chose it", () => {
+    expect(parseHomeBackground({ mode: "mesh" })).toEqual({ mode: "mesh" });
+    expect(showsHomeContentPanel({ mode: "mesh" })).toBe(false);
+  });
+
   it("accepts flat colors and local raster images", () => {
     expect(parseHomeBackground({ mode: "color", color: "#aAbB00" }))
       .toEqual({ mode: "color", color: "#aAbB00" });
@@ -22,13 +34,14 @@ describe("home background preferences", () => {
 
   it("preserves explicit panel choices and migrates legacy defaults", () => {
     const backgrounds = [
+      { mode: "plain" },
       { mode: "mesh" },
       { mode: "color", color: "#112233" },
       { mode: "image", image: "data:image/png;base64,AAAA" },
     ];
     for (const background of backgrounds) {
       expect(showsHomeContentPanel(parseHomeBackground(background)))
-        .toBe(background.mode !== "mesh");
+        .toBe(background.mode === "color" || background.mode === "image");
       for (const showPanel of [true, false]) {
         const parsed = parseHomeBackground({ ...background, showPanel });
         expect(parsed).toEqual({ ...background, showPanel });

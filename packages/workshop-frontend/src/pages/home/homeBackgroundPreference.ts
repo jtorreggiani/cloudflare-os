@@ -1,11 +1,13 @@
 export type HomeBackground = (
+  | { mode: "plain" }
   | { mode: "mesh" }
   | { mode: "color"; color: string }
   | { mode: "image"; image: string }
 ) & { showPanel?: boolean };
 
 export const MAX_BACKGROUND_IMAGE_BYTES = 1024 * 1024;
-export const DEFAULT_HOME_BACKGROUND: HomeBackground = { mode: "mesh" };
+/** Flat white in light mode and flat black in dark mode. */
+export const DEFAULT_HOME_BACKGROUND: HomeBackground = { mode: "plain" };
 const MAX_IMAGE_URL_LENGTH = Math.ceil(MAX_BACKGROUND_IMAGE_BYTES / 3) * 4 + 64;
 
 /** Accept only local raster data and flat colors, not remote URLs or SVG documents. */
@@ -13,6 +15,7 @@ export const parseHomeBackground = (value: unknown): HomeBackground => {
   if (!value || typeof value !== "object") return DEFAULT_HOME_BACKGROUND;
   const panel = "showPanel" in value && typeof value.showPanel === "boolean"
     ? { showPanel: value.showPanel } : {};
+  if ("mode" in value && value.mode === "plain") return { mode: "plain", ...panel };
   if ("mode" in value && value.mode === "mesh") return { mode: "mesh", ...panel };
   if ("mode" in value && value.mode === "color" && "color" in value &&
       typeof value.color === "string" && /^#[0-9a-f]{6}$/i.test(value.color)) {
@@ -26,9 +29,12 @@ export const parseHomeBackground = (value: unknown): HomeBackground => {
   return DEFAULT_HOME_BACKGROUND;
 };
 
-/** Legacy preferences retain their previous panel defaults. */
+/**
+ * The theme backgrounds (plain and hex grid) default to no panel; colors and images default to
+ * a panel. An explicit choice always wins, and legacy preferences keep their previous defaults.
+ */
 export const showsHomeContentPanel = (background: HomeBackground): boolean =>
-  background.showPanel ?? background.mode !== "mesh";
+  background.showPanel ?? (background.mode === "color" || background.mode === "image");
 
 export const homeBackgroundStorageKey = (userId: string): string =>
   `gadgets:home-background:${userId}`;

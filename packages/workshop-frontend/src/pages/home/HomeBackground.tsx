@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import { Button, Switch } from "@cloudflare/kumo";
+import { Palette } from "@phosphor-icons/react";
 import MeshBackground from "../../components/MeshBackground";
 import {
   DEFAULT_HOME_BACKGROUND,
@@ -64,7 +65,10 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
 
   return (
     <>
-      {background.mode === "mesh" ? (
+      {background.mode === "plain" ? (
+        <div aria-hidden="true"
+          className="pointer-events-none absolute inset-0 -z-10 overflow-hidden bg-white dark:bg-black" />
+      ) : background.mode === "mesh" ? (
         <div aria-hidden="true"
           className="pointer-events-none absolute inset-0 -z-10 overflow-hidden bg-kumo-base">
           <MeshBackground />
@@ -81,9 +85,13 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
       <div className={showsHomeContentPanel(background) ? "w-full max-w-2xl rounded-xl bg-kumo-base p-4 sm:p-6" : "contents"}>
         {children}
       </div>
-      <details className="relative z-10 mt-6 w-full max-w-2xl rounded-lg border border-kumo-line bg-kumo-base text-sm text-kumo-default shadow-sm sm:absolute sm:right-4 sm:top-3 sm:mt-0 sm:w-auto sm:max-w-[calc(100%-2rem)] sm:p-3">
-        <summary className="cursor-pointer px-4 py-3 sm:p-0">Customize background</summary>
-        <div className="flex min-w-0 flex-col gap-3 px-4 pb-4 sm:mt-3 sm:max-w-xs sm:p-0">
+      <details className="group absolute right-4 top-3 z-10 text-sm text-kumo-default">
+        <summary title="Customize background"
+          className="flex h-8 w-8 cursor-pointer list-none items-center justify-center rounded-md border border-kumo-line bg-kumo-base text-kumo-subtle shadow-sm transition-colors hover:bg-kumo-tint hover:text-kumo-default group-open:text-kumo-default [&::-webkit-details-marker]:hidden">
+          <Palette size={16} aria-hidden="true" />
+          <span className="sr-only">Customize background</span>
+        </summary>
+        <div className="absolute right-0 mt-2 flex w-72 max-w-[calc(100vw-2rem)] min-w-0 flex-col gap-3 rounded-lg border border-kumo-line bg-kumo-base p-3 shadow-sm">
           <p className="text-xs text-kumo-subtle">Saved for your account in this browser. Images stay on this device.</p>
           <Switch label="Show content panel" checked={showsHomeContentPanel(background)}
             onCheckedChange={(showPanel) => {
@@ -105,9 +113,18 @@ export const HomeBackground = ({ userId, children }: { userId?: string; children
             Image (PNG, JPEG, WebP; up to 1 MB)
             <input type="file" className="w-full min-w-0" accept="image/png,image/jpeg,image/webp" onChange={upload} />
           </label>
-          <Button size="sm" onClick={() => { uploadVersion.current++; save(DEFAULT_HOME_BACKGROUND); }}>
-            Restore default hex grid
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" onClick={() => {
+              uploadVersion.current++;
+              save({ mode: "mesh", showPanel: background.showPanel });
+            }}>
+              Hex grid
+            </Button>
+            <Button size="sm" onClick={() => { uploadVersion.current++; save(DEFAULT_HOME_BACKGROUND); }}>
+              Restore default
+            </Button>
+          </div>
+          <p className="text-xs text-kumo-subtle">The default is flat white in light mode and flat black in dark mode.</p>
           <p role="status" className="text-xs text-kumo-subtle">{error}</p>
         </div>
       </details>
